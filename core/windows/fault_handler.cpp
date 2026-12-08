@@ -113,6 +113,11 @@ static LONG WINAPI exceptionHandler(EXCEPTION_POINTERS *ep)
 
 	if (dwCode != EXCEPTION_ACCESS_VIOLATION)
 	{
+#ifdef LIBRETRO
+		// Not ours to end the process over: the frontend, or another core,
+		// may be expecting it
+		return EXCEPTION_CONTINUE_SEARCH;
+#endif
 		// Call the previous unhandled exception handler (presumably Breakpad) if any and terminate
 	    if (prevExceptionHandler != nullptr)
 	    {
@@ -153,6 +158,14 @@ static LONG WINAPI exceptionHandler(EXCEPTION_POINTERS *ep)
 	}
 #endif
 
+#ifdef LIBRETRO
+	// A frontend may run several copies of this core in one process (one
+	// machine each, every copy with its own RAM, code cache and handler), and a
+	// vectored handler sees every thread's faults. A fault this copy does not
+	// own may be another copy's fastmem access or protected page, so it goes on
+	// to the next handler; if nobody claims it the process dies as before.
+	return EXCEPTION_CONTINUE_SEARCH;
+#endif
 	ERROR_LOG(COMMON, "[GPF] Thread:%s PC %p unhandled access to %p", getThreadName(), (void *)context.pc, address);
 	if (prevExceptionHandler != nullptr)
 		prevExceptionHandler(ep);
