@@ -21,23 +21,56 @@
 #include "dcnet.h"
 #include "emulator.h"
 #include "cfg/option.h"
+#ifdef LIBRETRO
+#include "../../shell/libretro/ethernet_link.h"
+#endif
 
 namespace net::modbba
 {
 
+enum class Kind { None, PicoTcp, DCNet, Link };
+
 static Service *service;
-static bool usingDCNet;
+static Kind kind = Kind::None;
+
+static Kind wanted()
+{
+#ifdef LIBRETRO
+	// The frontend's link bus: other consoles it runs, cabled through a hub
+	if (config::BBALink)
+		return Kind::Link;
+#endif
+	return config::UseDCNet ? Kind::DCNet : Kind::PicoTcp;
+}
 
 bool start()
 {
-	if (service == nullptr || usingDCNet != config::UseDCNet)
+	Kind want = wanted();
+	if (service == nullptr || kind != want)
 	{
-		delete service;
-		if (config::UseDCNet)
+		if (service != nullptr)
+		{
+			// The link service lives as long as the core: it is never deleted
+			if (kind == Kind::Link)
+				service->term();
+			else
+				delete service;
+		}
+		switch (want)
+		{
+#ifdef LIBRETRO
+		case Kind::Link:
+			service = link::createService();
+			break;
+#endif
+		case Kind::DCNet:
 			service = new DCNetService();
-		else
+			break;
+		default:
 			service = new PicoTcpService();
-		usingDCNet = config::UseDCNet;
+			break;
+		}
+		kind = want;
 	}
 	return service->start();
 }
@@ -45,6 +78,16 @@ bool start()
 void stop() {
 	if (service != nullptr)
 		service->stop();
+}
+
+void term() {
+	if (service != nullptr)
+		service->term();
+}
+
+void stateLoaded() {
+	if (service != nullptr)
+		service->stateLoaded();
 }
 
 void writeModem(u8 b) {

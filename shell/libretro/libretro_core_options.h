@@ -251,6 +251,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "disabled",
    },
    {
+      CORE_OPTION_NAME "_bba_link",
+      "Broadband Adapter Link Cable",
+      NULL,
+      "Cable the Broadband Adapter to the other consoles the frontend is running (its link bus, as a LAN hub) instead of the Internet. Needs Broadband Adapter Emulation. (Restart Required)",
+      NULL,
+      "system",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled",
+   },
+   {
       CORE_OPTION_NAME "_upnp",
       "Enable UPnP",
       NULL,

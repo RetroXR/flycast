@@ -66,6 +66,8 @@
 #include "cheats.h"
 #include "rend/osd.h"
 #include "ControllerAudioInterface.h"
+#include "LinkInterface.h"
+#include "ethernet_link.h"
 #include "microphone.h"
 #include "ControllerDisplayInterface.h"
 #include "DeviceDisplayInterface.h"
@@ -497,6 +499,7 @@ void retro_deinit()
 {
 	INFO_LOG(COMMON, "retro_deinit");
 	mic_shutdown();
+	net::link::detachAll();
 	first_run = true;
 	memset(device_type, -1, sizeof(device_type));
 
@@ -581,6 +584,8 @@ static bool set_variable_visibility(void)
 		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
 		option_display.visible = platformIsDreamcast || settings.platform.isAtomiswave();
 		option_display.key = CORE_OPTION_NAME "_emulate_bba";
+		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
+		option_display.key = CORE_OPTION_NAME "_bba_link";
 		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
 		option_display.key = CORE_OPTION_NAME "_upnp";
 		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
@@ -910,6 +915,7 @@ static void update_variables(bool first_startup)
 	bool prevRotateScreen = rotate_screen;
 	bool prevDetectVsyncSwapInterval = libretro_detect_vsync_swap_interval;
 	bool emulateBba = config::EmulateBBA;
+	bool bbaLink = config::BBALink;
 	MapleDeviceType MapleExpansionDevicesPrev[2] = { MDT_None, MDT_None };
 	config::Settings::instance().setRetroEnvironment(environ_cb);
 	config::Settings::instance().setOptionDefinitions(option_defs_us);
@@ -1327,6 +1333,7 @@ static void update_variables(bool first_startup)
 		}
 		// must *not* be changed once a game is started
 		config::EmulateBBA.override(emulateBba);
+		config::BBALink.override(bbaLink);
 		dreampotato::update();
 	}
 }
@@ -2287,9 +2294,20 @@ static bool set_dx11_hw_render()
 #endif
 }
 
+// The frontend's link bus, where a cabled Broadband Adapter goes (ethernet_link.cpp)
+static void attachLinkInterface()
+{
+	retro_link_interface link{};
+	if (environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link))
+		net::link::setInterface(&link);
+	else
+		net::link::setInterface(nullptr);
+}
+
 // Loading/unloading games
 bool retro_load_game(const struct retro_game_info *game)
 {
+	attachLinkInterface();
 #if defined(IOS)
 	bool can_jit;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_JIT_CAPABLE, &can_jit) && !can_jit) {
@@ -2523,6 +2541,9 @@ void retro_unload_game()
 {
 	INFO_LOG(COMMON, "Flycast unloading game");
 	mic_shutdown();
+	// Off the cable before the machine stops: an emulation thread parked
+	// waiting on a peer that is stopping too would hold the stop up for ever
+	net::link::detachAll();
 	emu.unloadGame();
 	dreampotato::term();
 	game_data.clear();

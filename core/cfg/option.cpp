@@ -186,6 +186,8 @@ Option<bool> NetworkOutput("NetworkOutput", false, "network");
 Option<int> MultiboardSlaves("MultiboardSlaves", 1, "network");
 Option<bool> BattleCableEnable("BattleCable", false, "network");
 Option<bool> UseDCNet("DCNet", true, "network");
+// Only the libretro core has a frontend link bus to cable the adapter to
+Option<bool> BBALink("", false);
 OptionString ISPUsername("ISPUsername", "flycast1", "network");
 
 #ifdef USE_OMX

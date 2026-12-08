@@ -542,6 +542,7 @@ extern Option<bool> NetworkOutput;
 extern Option<int> MultiboardSlaves;
 extern Option<bool> BattleCableEnable;
 extern Option<bool> UseDCNet;
+extern Option<bool> BBALink;
 extern OptionString ISPUsername;
 
 #ifdef USE_OMX

@@ -23,6 +23,9 @@
 #include "serialize.h"
 #include "hw/sh4/sh4_sched.h"
 #include "cfg/option.h"
+#ifdef LIBRETRO
+#include "../../shell/libretro/ethernet_link.h"
+#endif
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -109,6 +112,16 @@ void pci_set_irq(PCIDevice *pci_dev, int level)
 static void bba_Init()
 {
 	NICConf nicConf = { 0xc, 0xa, 0xf, 0xe, 0, 0 };
+#ifdef LIBRETRO
+	if (config::BBALink)
+	{
+		// Every console on a cable needs an address of its own
+		memcpy(nicConf.macaddr.a, net::link::consoleMac(), 6);
+		const u8 *m = net::link::consoleMac();
+		WARN_LOG(NETWORK, "BBA: cabled to the link bus, MAC %02x:%02x:%02x:%02x:%02x:%02x",
+				m[0], m[1], m[2], m[3], m[4], m[5]);
+	}
+#endif
 	rtl8139device = rtl8139_init(&nicConf);
 	pci_rtl8139_realize(PCI_DEVICE(rtl8139device));
 
@@ -125,7 +138,7 @@ void bba_Term()
 {
 	if (rtl8139device != nullptr)
 	{
-		net::modbba::stop();
+		net::modbba::term();
 		rtl8139_destroy(rtl8139device);
 		rtl8139device = nullptr;
 	}
@@ -266,6 +279,26 @@ ssize_t qemu_send_packet(RTL8139State *s, const uint8_t *buf, int size)
 	return size;
 }
 
+// Called on the emulation thread by a backend that keeps emulated time (the
+// link cable): the frame reaches the chip now, or waits its turn behind the
+// ones already queued. Returns false when it had to be dropped.
+bool bba_link_deliver(const u8 *data, u32 len)
+{
+	if (len < 6 || len > MAX_ETH_FRAME_SIZE || rtl8139device == nullptr)
+		return false;
+	std::lock_guard<std::mutex> _(rxMutex);
+	if (rxQueue.empty() && rtl8139_can_receive(rtl8139device))
+	{
+		rtl8139_receive(rtl8139device, data, len);
+		return true;
+	}
+	if (rxQueue.size() >= RX_QUEUE_MAX)
+		return false;
+	rxQueue.emplace_back(data, data + len);
+	rxPending.store(true, std::memory_order_release);
+	return true;
+}
+
 // Called from the network threads
 int bba_recv_frame(const u8 *data, u32 len)
 {
@@ -312,6 +345,7 @@ void bba_Deserialize(Deserializer& deser)
     // returns true if the receiver is enabled and the network stack must be started
     if (rtl8139_deserialize(rtl8139device, deser))
         net::modbba::start();
+    net::modbba::stateLoaded();
 }
 
 #define POLYNOMIAL_BE 0x04c11db6

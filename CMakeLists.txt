@@ -980,6 +980,9 @@ if(LIBRETRO)
 		shell/libretro/libretro_core_options_intl.h
 		shell/libretro/libretro_core_options.h
 		shell/libretro/libretro.cpp
+		shell/libretro/LinkInterface.h
+		shell/libretro/ethernet_link.cpp
+		shell/libretro/ethernet_link.h
 		shell/libretro/LogManager.cpp
 		shell/libretro/LogManager.h
 		shell/libretro/microphone.cpp

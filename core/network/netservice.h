@@ -24,6 +24,10 @@ namespace net::modbba
 
 bool start();
 void stop();
+// The adapter is going away (hard reset, unload)
+void term();
+// A savestate was just loaded
+void stateLoaded();
 
 void writeModem(u8 b);
 int readModem();
@@ -37,6 +41,8 @@ public:
 	virtual ~Service() = default;
 	virtual bool start() = 0;
 	virtual void stop() = 0;
+	virtual void term() { stop(); }
+	virtual void stateLoaded() {}
 
 	virtual void writeModem(u8 b) = 0;
 	virtual int readModem() = 0;
