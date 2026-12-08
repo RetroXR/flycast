@@ -861,6 +861,14 @@ static bool retro_refresh_av_info()
 	return false;
 }
 
+// The size video_cb announces for the next frame: what the Vulkan context must
+// publish an image of (vk_context_lr.cpp), or the frontend reads past its end
+void retro_get_output_size(int& w, int& h)
+{
+	w = framebufferWidth;
+	h = framebufferHeight;
+}
+
 void retro_resize_renderer(int w, int h, float aspectRatio)
 {
 	if (w == framebufferWidth && h == framebufferHeight && aspectRatio == framebufferAspectRatio)

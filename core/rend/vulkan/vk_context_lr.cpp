@@ -401,10 +401,36 @@ bool VulkanContext::init(retro_hw_render_interface_vulkan *retro_render_if)
 	return true;
 }
 
-void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio)
+void retro_get_output_size(int& w, int& h);
+
+void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& frameExtent, float aspectRatio)
 {
 	if (image == vk::Image())
 		return;
+	// The image handed to the frontend must be the size video_cb announces:
+	// the frontend reads that many pixels out of it. The frame drawn can
+	// differ -- a blanked screen is a 1x1 texture of the border colour
+	// (RenderFramebuffer), and retro_resize_renderer ignores anything under
+	// 4x4 -- and publishing it at its own size had the frontend copy 640x480
+	// out of a 1x1 image, which lost the Vulkan device at Quake III's cut from
+	// its intro to its menu. The quad scales the frame to whatever it is drawn
+	// into, so the blank fills the screen as on the hardware.
+	vk::Extent2D extent = frameExtent;
+	int outWidth, outHeight;
+	retro_get_output_size(outWidth, outHeight);
+	if (outWidth > 0 && outHeight > 0
+			&& ((int)frameExtent.width != outWidth || (int)frameExtent.height != outHeight))
+	{
+		extent = vk::Extent2D(outWidth, outHeight);
+		static vk::Extent2D toldFrom, toldTo;
+		if (frameExtent != toldFrom || extent != toldTo)
+		{
+			WARN_LOG(RENDERER, "Vulkan: a %dx%d frame presented as %dx%d, the size the frontend is told",
+					frameExtent.width, frameExtent.height, extent.width, extent.height);
+			toldFrom = frameExtent;
+			toldTo = extent;
+		}
+	}
 	float shiftX, shiftY;
 	getVideoShift(shiftX, shiftY);
 
@@ -461,7 +487,9 @@ void VulkanContext::beginFrame(vk::Extent2D extent, vk::Image barrierImage)
 	{
 		colorAttachments[currentImage] = std::make_unique<FramebufferAttachment>(physicalDevice, device);
 		colorAttachments[currentImage]->Init(extent.width, extent.height, vk::Format::eR8G8B8A8Unorm,
-				vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
+				// TransferSrc: a frontend may copy the published image out
+				vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled
+					| vk::ImageUsageFlagBits::eTransferSrc,
 				"COLOR ATTACHMENT " + std::to_string(currentImage));
 		vk::ImageView imageView = colorAttachments[currentImage]->GetImageView();
 		vk::FramebufferCreateInfo createInfo(vk::FramebufferCreateFlags(), *renderPass,
