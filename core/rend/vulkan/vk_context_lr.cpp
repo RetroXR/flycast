@@ -18,6 +18,7 @@
     You should have received a copy of the GNU General Public License
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
+#include <cstring>
 #include "vulkan_context.h"
 #include "hw/pvr/Renderer_if.h"
 #include "compiler.h"
@@ -158,6 +159,23 @@ bool VkCreateDevice(retro_vulkan_context* context, VkInstance instance, VkPhysic
 
 	// Required swapchain extension
 	tryAddDeviceExtension(vk::KHRSwapchainExtensionName);
+
+	// What the frontend requires. libretro_vulkan.h's create_device contract,
+	// and the only way a frontend gets an extension onto a device the core
+	// creates: RetroXR's, for one, imports the frame images Godot exports
+	// (VK_KHR_external_memory_fd and friends), so a frame goes into Godot's
+	// texture without a trip through host memory. One the GPU lacks is skipped
+	// with a log line, never a failed device.
+	for (unsigned i = 0; i < num_required_device_extensions; i++)
+	{
+		const char* name = required_device_extensions ? required_device_extensions[i] : nullptr;
+		if (name == nullptr)
+			continue;
+		const bool already = std::find_if(enabledExtensions.begin(), enabledExtensions.end(),
+			[name](const char* enabled) { return std::strcmp(enabled, name) == 0; }) != enabledExtensions.end();
+		if (!already)
+			tryAddDeviceExtension(name);
+	}
 
 	// Enable VK_KHR_dedicated_allocation if available
 	if (physicalDeviceProperties.apiVersion >= VK_API_VERSION_1_1) {
