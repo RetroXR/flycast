@@ -684,7 +684,11 @@ void serialize(Serializer& ser)
 
 	interrupts_serialize(ser);
 
-	ser << (*p_sh4rcb).cntx;
+	// doSqWrite is a host address, which differs from one process to the
+	// next: a state keeps none, and a load sets it again (mmu_set_state)
+	Sh4Context cntx = p_sh4rcb->cntx;
+	cntx.doSqWrite = nullptr;
+	ser << cntx;
 
 	sh4_sched_serialize(ser);
 }
