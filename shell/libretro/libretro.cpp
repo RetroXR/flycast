@@ -2650,6 +2650,10 @@ bool retro_serialize(void *data, size_t size)
 		dc_serialize(ser);
 		// The link after the machine, where another build ignores it
 		net::link::serialize(ser);
+		// retro_serialize_size is an upper bound: the rest of the buffer is
+		// written too, so that a state is the same bytes however it was kept
+		if (ser.size() < size)
+			memset((u8 *)data + ser.size(), 0, size - ser.size());
 		result = true;
 		// A load starts the recompilers on empty block caches, and the blocks
 		// they have compiled (code checks, SMC hotspots) decide where a
