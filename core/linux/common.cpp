@@ -65,6 +65,10 @@ void fault_handler(int sn, siginfo_t * si, void *segfault_ctx)
 		return;
 	}
 
+#ifdef LIBRETRO
+	// Another copy of the core in this process may own it: the next handler's
+	if (next_segv_handler.sa_sigaction == nullptr)
+#endif
 	ERROR_LOG(COMMON, "SIGSEGV @ %p invalid access to %p", (void *)ctx.pc, si->si_addr);
 #endif
 
