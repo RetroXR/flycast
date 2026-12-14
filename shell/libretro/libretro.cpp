@@ -53,6 +53,7 @@
 #include "hw/gdrom/gdromv3.h"
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_sched.h"
+#include "hw/arm7/arm7_rec.h"
 #include "keyboard_map.h"
 #include "hw/maple/maple_cfg.h"
 #include "hw/naomi/systemsp.h"
@@ -66,7 +67,6 @@
 #include "cheats.h"
 #include "rend/osd.h"
 #include "ControllerAudioInterface.h"
-#include "LinkInterface.h"
 #include "ethernet_link.h"
 #include "microphone.h"
 #include "ControllerDisplayInterface.h"
@@ -824,6 +824,9 @@ bool setAVInfo(retro_system_av_info& avinfo)
 {
 	double sample_rate = 44100.0;
 	double fps = (fps_spg) ? fps_spg : SPG_CONTROL.isPAL() ? 50.0 : 59.945300;
+	// While linked every run covers a fixed span, whatever the video mode
+	if (net::link::attached())
+		fps = (double)SH4_MAIN_CLOCK / (double)net::link::span();
 
 	setGameGeometry(avinfo.geometry);
 	avinfo.timing.sample_rate = sample_rate;
@@ -917,6 +920,17 @@ static void setRotation()
 	environ_cb(RETRO_ENVIRONMENT_SET_ROTATION, &rotation);
 }
 
+// While attached the link bus is met on the thread that calls retro_run, and
+// the SH-4 stops only at instants of emulated time: at each vblank
+// (VblankPacing) and at the span's end, never at a present. A stop ends the
+// SH-4's timeslice, and whether a frame presents is up to the host renderer,
+// which a state does not hold.
+static void linkOverrides()
+{
+	config::ThreadedRendering.override(false);
+	config::VblankPacing.override(true);
+}
+
 static void update_variables(bool first_startup)
 {
 	bool wasThreadedRendering = config::ThreadedRendering;
@@ -928,8 +942,13 @@ static void update_variables(bool first_startup)
 	config::Settings::instance().setRetroEnvironment(environ_cb);
 	config::Settings::instance().setOptionDefinitions(option_defs_us);
 	config::Settings::instance().load(false);
+	if (net::link::attached())
+		linkOverrides();
 
 	retro_variable var;
+
+	var.key = CORE_OPTION_NAME "_bba_link_mac";
+	net::link::setMacTail(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value ? atoi(var.value) : 0);
 
 	var.key = CORE_OPTION_NAME "_per_content_vmus";
 	unsigned previous_per_content_vmus = per_content_vmus;
@@ -1370,9 +1389,13 @@ void retro_run()
 		msg.frames = 1;
 		environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
 
-		video_cb(NULL, 0, 0, 0);
-		poll_cb();
-		return;
+		// While linked the span is emulated all the same
+		if (!net::link::attached())
+		{
+			video_cb(NULL, 0, 0, 0);
+			poll_cb();
+			return;
+		}
 	}
 
 #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
@@ -1391,8 +1414,21 @@ void retro_run()
 		settings.input.fastForwardMode = fastforward;
 
 	is_dupe = true;
+	const bool linked = net::link::attached();
+	if (linked)
+		net::link::frameStart();
 	try {
-		if (config::ThreadedRendering)
+		if (linked)
+		{
+			// A fixed span of SH-4 cycles, ended by emulated time on this
+			// thread (never a render thread while attached). A frame presented
+			// stops the CPU; it goes on to the span's end, and the last frame
+			// presented is the one shown.
+			const u64 end = net::link::frameEndTick();
+			while (sh4_sched_now64() < end && emu.render())
+				;
+		}
+		else if (config::ThreadedRendering)
 		{
 			// Render
 			for (int i = 0; i < 5 && is_dupe; i++)
@@ -1408,6 +1444,8 @@ void retro_run()
 		os_notify(e.what(), 5000);
 		environ_cb(RETRO_ENVIRONMENT_SHUTDOWN, NULL);
 	}
+	if (linked)
+		net::link::frameEnd();
 
 #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
 	if (isOpenGL(config::RendererType))
@@ -1458,6 +1496,16 @@ static bool loadGame()
 	return true;
 }
 
+// The Broadband Adapter on the frontend's link bus (ethernet_link.cpp), when
+// the options cable it. Attached, the SH-4 runs on the retro_run thread.
+static void syncLink()
+{
+	const bool wanted = config::EmulateBBA && config::BBALink
+			&& (settings.platform.isConsole() || settings.platform.isAtomiswave());
+	if (net::link::sync(wanted))
+		linkOverrides();
+}
+
 void retro_reset()
 {
 	std::lock_guard<std::mutex> lock(mtx_serialization);
@@ -1470,6 +1518,9 @@ void retro_reset()
 	if (rotate_game)
 		config::Widescreen.override(false);
 	config::Rotate90 = false;
+	// The options were read again: the port follows them, and its ticks start again
+	syncLink();
+	net::link::reset();
 
 	retro_game_geometry geometry;
 	setGameGeometry(geometry);
@@ -2285,7 +2336,7 @@ static bool set_dx11_hw_render()
 {
 #ifdef HAVE_D3D11
 	retro_hw_render_callback hw_render_{};
-	hw_render_.context_type = RETRO_HW_CONTEXT_DIRECT3D;
+	hw_render_.context_type = RETRO_HW_CONTEXT_D3D11;
 	hw_render_.version_major = 11;
 	hw_render_.version_minor = 0;
 	hw_render_.context_reset = dx11_context_reset;
@@ -2302,20 +2353,10 @@ static bool set_dx11_hw_render()
 #endif
 }
 
-// The frontend's link bus, where a cabled Broadband Adapter goes (ethernet_link.cpp)
-static void attachLinkInterface()
-{
-	retro_link_interface link{};
-	if (environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link))
-		net::link::setInterface(&link);
-	else
-		net::link::setInterface(nullptr);
-}
-
 // Loading/unloading games
 bool retro_load_game(const struct retro_game_info *game)
 {
-	attachLinkInterface();
+	net::link::init(environ_cb);
 #if defined(IOS)
 	bool can_jit;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_JIT_CAPABLE, &can_jit) && !can_jit) {
@@ -2471,7 +2512,7 @@ bool retro_load_game(const struct retro_game_info *game)
 	{
 		foundRenderApi = set_vulkan_hw_render();
 	}
-	else if (preferred == RETRO_HW_CONTEXT_DIRECT3D)
+	else if (preferred == RETRO_HW_CONTEXT_D3D11)
 	{
 		foundRenderApi = set_dx11_hw_render();
 	}
@@ -2522,6 +2563,7 @@ bool retro_load_game(const struct retro_game_info *game)
 	config::ScreenStretching = 100;
 	if (!loadGame())
 		return false;
+	syncLink();
 
 	rotate_game = config::Rotate90;
 	if (rotate_game)
@@ -2549,8 +2591,6 @@ void retro_unload_game()
 {
 	INFO_LOG(COMMON, "Flycast unloading game");
 	mic_shutdown();
-	// Off the cable before the machine stops: an emulation thread parked
-	// waiting on a peer that is stopping too would hold the stop up for ever
 	net::link::detachAll();
 	emu.unloadGame();
 	dreampotato::term();
@@ -2588,6 +2628,7 @@ size_t retro_serialize_size()
 		size += elan::ERAM_SIZE;
 	if (settings.platform.isSystemSP() && systemsp::SystemSpCart::Instance != nullptr)
 		size += systemsp::SystemSpCart::Instance->getSerializedMediaSize();
+	size += net::link::serializeSize();
 	return size + (settings.platform.isNaomi() || settings.platform.isSystemSP() ? 20_MB : 10_MB);
 }
 
@@ -2607,7 +2648,21 @@ bool retro_serialize(void *data, size_t size)
 	try {
 		Serializer ser(data, size);
 		dc_serialize(ser);
+		// The link after the machine, where another build ignores it
+		net::link::serialize(ser);
 		result = true;
+		// A load starts the recompilers on empty block caches, and the blocks
+		// they have compiled (code checks, SMC hotspots) decide where a
+		// timeslice ends, so where an interrupt is taken. While linked the run
+		// goes on from the save as a load of it would, its caches emptied too
+		// (Emulator::loadstate).
+		if (net::link::attached())
+		{
+#if FEAT_AREC == DYNAREC_JIT
+			aica::arm::recompiler::flush();
+#endif
+			emu.getSh4Executor()->ResetCache();
+		}
 	} catch (const Serializer::Exception& e) {
 		ERROR_LOG(SAVESTATE, "Saving state failed: %s", e.what());
 	} 
@@ -2634,6 +2689,7 @@ bool retro_unserialize(const void * data, size_t size)
 	try {
 		Deserializer deser(data, size);
 		emu.loadstate(deser);
+		net::link::deserialize(deser);
 	    retro_audio_flush_buffer();
 	    /* The restored device may re-issue StartAudioRecording; whatever is
 	     * queued belongs to before the state was saved. */

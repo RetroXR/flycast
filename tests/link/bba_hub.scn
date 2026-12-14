@@ -1,0 +1,59 @@
+# Two Dreamcasts with Broadband Adapters on one Ethernet hub, the link
+# interface's "ethernet" shared medium (port 4, SH4_MAIN_CLOCK), each
+# booting a game on the HLE BIOS, and the RetroArch link test core on the
+# same hub sending 60-byte frames to every port: the Dreamcasts take them off
+# the bus and hand them to the RTL8139 at their landing ticks.
+#
+# Run from a RetroArch checkout:
+#   make -C samples/link/harness all proof HAVE_EGL=1 BUILD_DIR=/tmp/lh-flycast \
+#      PROOF=/abs/flycast/tests/link/bba_hub.scn \
+#      BIND='test=/tmp/lh-flycast/link_test_libretro.so
+#            flycast=/abs/flycast_libretro.so game=/abs/game.chd'
+#
+# Quake III first draws at frame 186 on the HLE BIOS, so each checkpoint
+# comes at least that long after a boot or a reset. It draws every other
+# frame. A picture is the host renderer's, not the state's: so that the first
+# frame after a load shows one, a frame shows what it renders, not the render
+# of the frame before (no delayed frame swapping), and the save comes before
+# a frame that draws.
+#
+# A port on a shared medium takes no cable line, and the bus refuses to pull
+# one, so the pull and plug are a hold of console 1 and its end: the hub
+# loses it and gets it back. A hold needs every port on the hub quiet, so the
+# test core stops sending 30 frames before it and starts again after.
+# Then console 1 is reset. The test core waits inside a frame for the
+# Dreamcasts, so it saves inside an advance. It runs at the Dreamcasts' frame
+# span, 3336375 ticks of 200 MHz, so console 1 comes back from the hold on
+# console 0's frame edges, where a reset can reach it.
+console 0 core=flycast rom=game render=gl stack=16777216
+console 1 core=flycast rom=game render=gl stack=16777216
+console 2 core=test
+option 0 reicast_emulate_bba enabled
+option 0 reicast_bba_link enabled
+option 0 reicast_bba_link_mac 1
+option 0 reicast_hle_bios enabled
+option 0 reicast_threaded_rendering disabled
+option 0 reicast_delay_frame_swapping disabled
+option 1 reicast_emulate_bba enabled
+option 1 reicast_bba_link enabled
+option 1 reicast_bba_link_mac 2
+option 1 reicast_hle_bios enabled
+option 1 reicast_threaded_rendering disabled
+option 1 reicast_delay_frame_swapping disabled
+option 2 link_test_protocol_0 ethernet
+option 2 link_test_shared_0 on
+option 2 link_test_max_ports_0 0
+option 2 link_test_fps 200000000/3336375
+option 2 link_test_rate_0 200000000
+option 2 link_test_payload_len 60
+option 2 link_test_send_0 broadcast
+option 2 link_test_send_frames 0-329,450-999999
+option 2 link_test_save_in_advance on
+240 checkpoint boot
+301 save mid
+301 checkpoint mid
+360 hold 1
+420 unhold 1
+480 reset 1
+720 checkpoint late
+780 end

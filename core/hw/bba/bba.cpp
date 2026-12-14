@@ -45,6 +45,10 @@ static std::atomic<bool> rxPending;
 static int rxSchedId = -1;
 constexpr size_t RX_QUEUE_MAX = 64;
 constexpr int RX_POLL_CYCLES = 1_sh4ms;
+// The link cable hands its frames to the chip itself, on the emulation
+// thread, and needs no poll. A state does not hold the poll, so while the
+// cable is in, none runs: the scheduler is then all in the state.
+static bool linkCabled;
 
 static int rxDeliver(int tag, int cycles, int jitter, void *arg)
 {
@@ -131,7 +135,16 @@ static void bba_Init()
 
 	rxClear();
 	rxSchedId = sh4_sched_register(0, rxDeliver);
-	sh4_sched_request(rxSchedId, RX_POLL_CYCLES);
+	if (!linkCabled)
+		sh4_sched_request(rxSchedId, RX_POLL_CYCLES);
+}
+
+// On the emulation thread, with the CPU stopped
+void bba_link_cabled(bool cabled)
+{
+	linkCabled = cabled;
+	if (rxSchedId != -1)
+		sh4_sched_request(rxSchedId, cabled ? -1 : RX_POLL_CYCLES);
 }
 
 void bba_Term()
@@ -280,23 +293,17 @@ ssize_t qemu_send_packet(RTL8139State *s, const uint8_t *buf, int size)
 }
 
 // Called on the emulation thread by a backend that keeps emulated time (the
-// link cable): the frame reaches the chip now, or waits its turn behind the
-// ones already queued. Returns false when it had to be dropped.
-bool bba_link_deliver(const u8 *data, u32 len)
+// link cable), when the frame lands: 1 when the chip took it (or dropped it,
+// its receiver off), 0 when its receive ring is full and the frame must wait
+// its turn, -1 when there is no chip.
+int bba_link_deliver(const u8 *data, u32 len)
 {
 	if (len < 6 || len > MAX_ETH_FRAME_SIZE || rtl8139device == nullptr)
-		return false;
-	std::lock_guard<std::mutex> _(rxMutex);
-	if (rxQueue.empty() && rtl8139_can_receive(rtl8139device))
-	{
-		rtl8139_receive(rtl8139device, data, len);
-		return true;
-	}
-	if (rxQueue.size() >= RX_QUEUE_MAX)
-		return false;
-	rxQueue.emplace_back(data, data + len);
-	rxPending.store(true, std::memory_order_release);
-	return true;
+		return -1;
+	if (!rtl8139_can_receive(rtl8139device))
+		return 0;
+	rtl8139_receive(rtl8139device, data, len);
+	return 1;
 }
 
 // Called from the network threads

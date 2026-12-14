@@ -16,25 +16,25 @@
     You should have received a copy of the GNU General Public License
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
-// The Broadband Adapter's Ethernet port, cabled to other consoles the frontend
-// is running, through the bus the frontend hosts (LinkInterface.h).
+// The Broadband Adapter's Ethernet port, on the link bus the frontend hosts
+// (libretro.h, RETRO_ENVIRONMENT_GET_LINK_INTERFACE), version 1.
 //
-// The far end is a hub. Every frame this adapter sends goes to every other
-// console on the cable, and every frame they send arrives here; the RTL8139's
-// own address filter keeps what is meant for it. The wire is the one the
-// GameCube's and PlayStation 2's adapters and the Xbox speak ("ethernet": one
-// message is one Ethernet II frame from the destination MAC on, no preamble,
-// no FCS), so a Dreamcast can share a hub with them and ignore their traffic.
+// The port is on a shared medium, a hub: every frame this adapter sends goes
+// to every other console on it, and every frame they send arrives here; the
+// RTL8139's own address filter keeps what is meant for it. The wire is the
+// "ethernet" one of the GameCube's and PlayStation 2's adapters (one message
+// is one Ethernet II frame from the destination MAC on, no preamble, no FCS),
+// so a Dreamcast can share a hub with them and ignore their traffic.
 //
-// What the bus adds over a socket is a clock. A frame is stamped with the
-// SH-4 cycle it lands at and handed to the chip when this console reaches that
-// cycle, on the emulation thread, from an SH-4 scheduler event -- so what a
-// game hears depends on emulated time alone. The pacing is the GameCube
-// adapter's (Dolphin's LinkBBA.cpp) and the PS2's before it: a console
-// promises the others not to send anything that lands within the next
-// millisecond, may run only as far as every other console has promised, and
-// meets the cable twice per promise so consoles a little apart run together
-// instead of taking turns.
+// The port's clock is the SH-4's, SH4_MAIN_CLOCK. While it is attached the
+// SH-4 runs on the thread that calls retro_run, never on a thread of its own
+// (the renderer is not threaded then), and every retro_run covers the same
+// span of SH-4 cycles, ended by emulated time, not by a frame. An SH-4
+// scheduler event meets the bus inside the run: the console promises the
+// others to send nothing before a millisecond ahead, asks for half that, and
+// never runs past what it was granted except to finish the scheduler's
+// timeslice. A frame received is applied (handed to the chip) at its landing
+// tick, which the bus hands over only once a grant has passed it.
 //
 // DHCP is answered inside the console, as a router on the cable would, with an
 // address that is this console's alone: 10.x.y.z/8, x.y.z the tail of its MAC.
@@ -45,74 +45,99 @@
 // gateway (Quake III: "Configuring...", 2026-12-08).
 //
 // Diagnostics, by environment: FLYCAST_ETH_DIAG (how often the console met the
-// cable and how long it waited), FLYCAST_ETH_LOG (one decoded line a frame),
-// FLYCAST_ETH_AHEAD_US (the promise), FLYCAST_ETH_DNS_ROUTER (every name is
-// the router: what a game does past its master server lookup).
+// cable), FLYCAST_ETH_LOG (one decoded line a frame), FLYCAST_ETH_AHEAD_US
+// (the promise), FLYCAST_ETH_DNS_ROUTER (every name is the router: what a game
+// does past its master server lookup).
 #include "ethernet_link.h"
-#include "LinkInterface.h"
+#include "emulator.h"
+#include "cfg/option.h"
 #include "network/netservice.h"
 #include "hw/bba/bba.h"
+#include "hw/sh4/sh4_if.h"
 #include "hw/sh4/sh4_sched.h"
+#include "serialize.h"
 #include "log/Log.h"
 
 #include <algorithm>
-#include <chrono>
-#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <mutex>
 #include <random>
 #include <vector>
 
 namespace net::link
 {
 
-// Named the same in every core that speaks it.
-constexpr const char PROTOCOL[] = "ethernet";
 // Ports 0-3 are the controller sockets, as on a GameCube, whose adapter is 4 too.
 constexpr unsigned PORT = 4;
 constexpr u64 CLOCK_RATE = SH4_MAIN_CLOCK;
+// A retro_run's span: one video frame of the BIOS's mode, in SH-4 cycles, as
+// the PVR counts it (spg.cpp: Line_Cycles * lines), 59.9453 Hz or 50 Hz.
+constexpr u64 SPAN_NTSC = 3336375;
+constexpr u64 SPAN_PAL = 4000000;
 
 // The longest frame a hub passes on, a tagged one included, and the shortest
 // the wire pads every frame to.
 constexpr size_t FRAME_MAX = 1518;
 constexpr size_t FRAME_MIN = 60;
-// Frames received and not yet due. Past this the rest wait on the bus, which
-// keeps them in order: back-pressure, not loss.
-constexpr size_t RX_QUEUE = 512;
+// Frames received and not yet applied. A hub drops what does not fit.
+constexpr size_t RX_MAX = 1024;
+// How long a frame waits when the chip's receive ring is full
+constexpr u64 RX_RETRY = SH4_MAIN_CLOCK / 10000;
 
-// Set by the libretro shell: the interface for as long as a game is loaded.
-static std::mutex ifaceMutex;
+static const retro_link_port_info portInfo {
+	PORT, RETRO_LINK_PROTOCOL_ETHERNET, "Broadband Adapter", CLOCK_RATE,
+	0, RETRO_LINK_PORT_SHARED_MEDIUM, 0
+};
+static const retro_link_port_info *const portList[] { &portInfo, nullptr };
+
 static retro_link_interface iface;
 static bool haveIface;
 
 static u8 mac[6];
 static bool haveMac;
+static unsigned macTail;
 
-void setInterface(const retro_link_interface *link)
+bool init(retro_environment_t env)
 {
-	std::lock_guard<std::mutex> _(ifaceMutex);
-	haveIface = link != nullptr;
-	if (link != nullptr)
-		iface = *link;
+	retro_link_interface li {};
+	li.interface_version = RETRO_LINK_INTERFACE_VERSION;
+	li.ports = portList;
+	li.flags = 0;
+	haveIface = env(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &li) && li.interface_version >= 1;
+	if (haveIface)
+		iface = li;
+	return haveIface;
+}
+
+void setMacTail(unsigned n)
+{
+	macTail = n;
 }
 
 const u8 *consoleMac()
 {
-	if (!haveMac)
+	if (!haveMac || macTail != 0)
 	{
-		// SEGA's OUI and three random bytes, made per run: every console in a
-		// frontend reads the same settings, and two with one MAC cannot talk.
-		// The first of the three is also the second byte of this console's IP,
-		// so it is never 0 or 255.
-		std::random_device rd;
 		mac[0] = 0x00;
 		mac[1] = 0xd0;
 		mac[2] = 0xf1;
-		mac[3] = (u8)(1 + rd() % 254);
-		mac[4] = (u8)rd();
-		mac[5] = (u8)rd();
+		if (macTail != 0)
+		{
+			// Chosen by the user, the same every run: 10.n.n.n
+			mac[3] = mac[4] = mac[5] = (u8)macTail;
+		}
+		else
+		{
+			// SEGA's OUI and three random bytes, made per run: every console
+			// in a frontend reads the same settings, and two with one MAC
+			// cannot talk. The first of the three is also the second byte of
+			// this console's IP, so it is never 0 or 255.
+			std::random_device rd;
+			mac[3] = (u8)(1 + rd() % 254);
+			mac[4] = (u8)rd();
+			mac[5] = (u8)rd();
+		}
 		haveMac = true;
 	}
 	return mac;
@@ -194,14 +219,13 @@ struct Frame
 class LinkService final : public modbba::Service
 {
 public:
-	~LinkService() override {
-		term();
-	}
-
-	bool start() override;
-	void stop() override;
-	void term() override;
-	void stateLoaded() override;
+	bool start() override { return handle != nullptr; }
+	// The game reset its adapter (GAPS reset), or the adapter is going away
+	// with the machine (a hard reset, a savestate load): the port stays on the
+	// bus and keeps what it holds. A frame that lands meanwhile reaches the
+	// chip that is there then, which drops it if its receiver is off.
+	void stop() override {}
+	void term() override {}
 
 	// No modem behind a Broadband Adapter
 	void writeModem(u8 b) override {}
@@ -210,50 +234,57 @@ public:
 
 	void receiveEthFrame(const u8 *frame, u32 size) override;
 
+	bool attach();
+	void detach();
+	bool attached() const { return handle != nullptr; }
+	u64 span() const { return spanTicks; }
+	void frameStart();
+	u64 frameEndTick() const { return frameEnd_; }
+	void frameEnd();
+	void renumber() { renumbered = true; }
+	void serialize(Serializer& ser);
+	void deserialize(Deserializer& deser);
 	int tick();
-	void detachFromShell();
 
 private:
-	u64 now();
-	void rendezvous(u64 now);
+	void advanceAt(u64 local);
+	void refreshPeers();
 	void drain();
 	void deliver(u64 now);
 	void insert(Frame&& f);
-	void arm();
+	void arm(u64 now);
 	bool answerDhcp(const u8 *frame, u32 size);
 	bool answerRouter(const u8 *frame, u32 size);
 	void reply(std::vector<u8>&& frame);
 
-	// The handle, valid while attached. Detached from the shell's thread at
-	// unload (which also returns an emulation thread parked in advance), so
-	// read through the atomic.
-	std::atomic<retro_link_port_t *> handle { nullptr };
-	retro_link_interface link {};
+	retro_link_port_t *handle = nullptr;
 	int schedId = -1;
-
+	u64 spanTicks = 0;
 	u64 ahead = 0;
 	u64 grain = 0;
-	u64 grainAlone = 0;
-	u64 gap = 0;
-	u64 safe = 0;
-	u64 nextRv = 0;
-	u64 lastStamp = 0;
-	u64 virt = 0;
-	u64 lastRaw = 0;
-	bool haveRaw = false;
 	unsigned peers = 0;
+
+	// Saved with the console: where the port stands at the frame edge, its
+	// promise, its last stamp, the frames received and not yet applied
+	u64 edge = 0;
+	u64 safe = 0;
+	u64 lastStamp = 0;
+	u64 retryAt = 0;
 	std::deque<Frame> rx;
+	// The next frame start takes the edge from the SH-4 clock: after an
+	// attach, a reset or a load of a state that has no link in it
+	bool renumbered = true;
+
+	// Inside a retro_run
+	bool inRun = false;
+	u64 frameEnd_ = 0;
+	u64 limit = 0;
+
 	u64 sent = 0;
 	u64 received = 0;
-
-	// FLYCAST_ETH_DIAG: how often this console met the cable and how long it
-	// waited there, every couple of seconds of wall time
 	bool diag = false;
-	std::chrono::steady_clock::time_point diagSince;
 	u64 diagMeets = 0;
-	u64 diagStart = 0;
-	double diagWaitMs = 0;
-	double diagMaxMs = 0;
+	u64 diagFrames = 0;
 };
 
 LinkService *service;
@@ -263,32 +294,20 @@ int tickCallback(int tag, int cycles, int jitter, void *arg)
 	return static_cast<LinkService *>(arg)->tick();
 }
 
-bool LinkService::start()
+bool LinkService::attach()
 {
-	if (handle.load() != nullptr)
+	if (handle != nullptr)
 		return true;
-
-	retro_link_port_t *h = nullptr;
+	if (!haveIface)
 	{
-		std::lock_guard<std::mutex> _(ifaceMutex);
-		if (!haveIface)
-		{
-			static bool told;
-			if (!told)
-				WARN_LOG(NETWORK, "[Ethernet] the frontend has no link bus; the adapter has nothing plugged in");
-			told = true;
-			return false;
-		}
-		link = iface;
-		h = link.attach(PORT, PROTOCOL, CLOCK_RATE);
-		if (h == nullptr)
-		{
-			WARN_LOG(NETWORK, "[Ethernet] the frontend refused link port %u", PORT);
-			return false;
-		}
-		// Stored under the lock, so an unload taking the interface away
-		// either finds this handle to detach or stops the attach above
-		handle = h;
+		WARN_LOG(NETWORK, "[Ethernet] the frontend has no link bus; the adapter has nothing plugged in");
+		return false;
+	}
+	handle = iface.attach(PORT, RETRO_LINK_PROTOCOL_ETHERNET, CLOCK_RATE);
+	if (handle == nullptr)
+	{
+		WARN_LOG(NETWORK, "[Ethernet] the frontend refused link port %u", PORT);
+		return false;
 	}
 
 	u64 aheadUs = 1000;
@@ -298,94 +317,143 @@ bool LinkService::start()
 		if (v > 0)
 		{
 			aheadUs = (u64)v;
-			WARN_LOG(NETWORK, "[Ethernet] promise %ld us, stretch %ld us (FLYCAST_ETH_AHEAD_US)", v, v / 2);
+			WARN_LOG(NETWORK, "[Ethernet] promise %ld us, request %ld us (FLYCAST_ETH_AHEAD_US)", v, v / 2);
 		}
 	}
-	ahead = CLOCK_RATE * aheadUs / 1000000;
+	ahead = std::max<u64>(CLOCK_RATE * aheadUs / 1000000, 2);
 	grain = std::max<u64>(ahead / 2, 1);
-	grainAlone = CLOCK_RATE / 60;
-	gap = CLOCK_RATE / 4;
-	haveRaw = false;
-	virt = safe = nextRv = lastStamp = 0;
+	// PAL and PAL-N run at 50 Hz, NTSC, PAL-M and VGA at 59.9453 Hz
+	spanTicks = config::Broadcast == 1 || config::Broadcast == 3 ? SPAN_PAL : SPAN_NTSC;
+	renumbered = true;
+	safe = lastStamp = retryAt = 0;
+	rx.clear();
+	inRun = false;
 	peers = 0;
 	sent = received = 0;
-	rx.clear();
 	diag = std::getenv("FLYCAST_ETH_DIAG") != nullptr;
 	frameLog = std::getenv("FLYCAST_ETH_LOG") != nullptr;
-	diagSince = std::chrono::steady_clock::now();
-	diagMeets = 0;
-	diagWaitMs = diagMaxMs = 0;
-
-	const u8 *m = consoleMac();
-	WARN_LOG(NETWORK, "[Ethernet] on link port %u as %02x:%02x:%02x:%02x:%02x:%02x, DHCP offers 10.%d.%d.%d/8",
-			PORT, m[0], m[1], m[2], m[3], m[4], m[5], m[3], m[4], m[5]);
-
 	if (schedId == -1)
 		schedId = sh4_sched_register(0, tickCallback, this);
-	// Meet the cable at once: the others are held where this console joined
-	// until it says where it stands.
-	sh4_sched_request(schedId, 1);
+	bba_link_cabled(true);
+
+	const u8 *m = consoleMac();
+	WARN_LOG(NETWORK, "[Ethernet] on link port %u as %02x:%02x:%02x:%02x:%02x:%02x, DHCP offers 10.%d.%d.%d/8, %llu cycles a run",
+			PORT, m[0], m[1], m[2], m[3], m[4], m[5], m[3], m[4], m[5], (unsigned long long)spanTicks);
 	return true;
 }
 
-// The game reset its adapter (GAPS reset). The cable stays plugged in: the
-// next thing the game does is bring the chip up again.
-void LinkService::stop()
+void LinkService::detach()
 {
-	rx.clear();
-}
-
-void LinkService::detachFromShell()
-{
-	retro_link_port_t *h = handle.exchange(nullptr);
-	if (h == nullptr)
+	if (handle == nullptr)
 		return;
-	link.detach(h);
+	iface.detach(handle);
+	handle = nullptr;
+	inRun = false;
+	rx.clear();
+	if (schedId != -1)
+		sh4_sched_request(schedId, -1);
+	bba_link_cabled(false);
 	WARN_LOG(NETWORK, "[Ethernet] off the cable (%llu frames sent, %llu received)",
 			(unsigned long long)sent, (unsigned long long)received);
 }
 
-// The adapter is going away (a hard reset, an unload): leave the bus and the
-// scheduler. Runs with the emulation stopped.
-void LinkService::term()
+void LinkService::refreshPeers()
 {
-	detachFromShell();
-	if (schedId != -1)
-	{
-		sh4_sched_unregister(schedId);
-		schedId = -1;
-	}
-	rx.clear();
-	peers = 0;
+	unsigned count = 0;
+	if (iface.peers(handle, &count) < 0)
+		count = 0;
+	if (count < 2)
+		count = 0;
+	if (count != peers)
+		WARN_LOG(NETWORK, "[Ethernet] the hub now joins %u console(s)%s", count ? count : 1,
+				count >= 2 ? "" : " -- nothing on the other end");
+	peers = count;
 }
 
-// The scheduler's own entries are not in a savestate, and the SH-4 clock just
-// jumped: start counting again and meet the cable at once.
-void LinkService::stateLoaded()
+// The frame-start advance, before anything is emulated
+void LinkService::frameStart()
 {
-	haveRaw = false;
-	nextRv = 0;
-	rx.clear();
-	if (handle.load() != nullptr && schedId != -1)
-		sh4_sched_request(schedId, 1);
+	const u64 now = sh4_sched_now64();
+	if (renumbered)
+	{
+		// A new numbering: the SH-4 clock is where the port stands. Frames
+		// held from before are overdue and land now; promises and stamps from
+		// before no longer bind.
+		for (Frame& f : rx)
+			f.tick = now;
+		edge = now;
+		safe = lastStamp = retryAt = 0;
+		renumbered = false;
+	}
+	frameEnd_ = edge + spanTicks;
+	inRun = true;
+	advanceAt(edge);
+	deliver(now);
+	arm(now);
 }
 
-// The SH-4 clock, kept monotonic across a savestate load or a reset: the bus
-// must never see this console go backwards. A jump of more than a quarter
-// second either way counts as no time at all.
-u64 LinkService::now()
+// An advance from where the port stands, or stopped (at a grant, counted as
+// standing at it however far the timeslice ran past). Asks for half the
+// promise, never past the frame end.
+void LinkService::advanceAt(u64 local)
 {
-	u64 raw = sh4_sched_now64();
-	if (!haveRaw)
+	safe = std::max(safe, local + ahead);
+	const u64 request = std::min({ safe, local + grain, frameEnd_ });
+	u32 wake = RETRO_LINK_WAKE_NONE;
+	const u64 grant = iface.advance(handle, local, safe, request, &wake);
+	if (wake & (RETRO_LINK_WAKE_TOPOLOGY | RETRO_LINK_WAKE_DETACHED))
+		refreshPeers();
+	limit = grant == RETRO_LINK_UNBOUNDED ? frameEnd_ : std::min(grant, frameEnd_);
+	diagMeets++;
+	drain();
+}
+
+// The SH-4 scheduler's event, inside the run: meet the bus at the grant,
+// hand the chip what has landed, stop the CPU at the frame end
+int LinkService::tick()
+{
+	if (!inRun || handle == nullptr)
+		return 0;
+	const u64 now = sh4_sched_now64();
+	while (now >= limit && limit < frameEnd_)
+		advanceAt(limit);
+	deliver(now);
+	if (now >= frameEnd_)
 	{
-		haveRaw = true;
-		lastRaw = raw;
-		return virt;
+		emu.getSh4Executor()->Stop();
+		return 0;
 	}
-	if (raw > lastRaw && raw - lastRaw <= gap)
-		virt += raw - lastRaw;
-	lastRaw = raw;
-	return virt;
+	arm(now);
+	return 0;
+}
+
+// The frame-end publish, at the frame-end tick however far the last
+// timeslice ran past it: what it ran past carries into the next run
+void LinkService::frameEnd()
+{
+	if (!inRun)
+		return;
+	const u64 now = sh4_sched_now64();
+	safe = std::max(safe, frameEnd_ + ahead);
+	u32 wake = RETRO_LINK_WAKE_NONE;
+	iface.advance(handle, frameEnd_, safe, frameEnd_, &wake);
+	if (wake & (RETRO_LINK_WAKE_TOPOLOGY | RETRO_LINK_WAKE_DETACHED))
+		refreshPeers();
+	diagMeets++;
+	drain();
+	deliver(now);
+	edge = frameEnd_;
+	inRun = false;
+	// Nothing is due between runs: the event is not in a savestate
+	sh4_sched_request(schedId, -1);
+
+	if (diag && ++diagFrames % 120 == 0)
+	{
+		WARN_LOG(NETWORK, "[Ethernet] diag: tick %llu, %llu meets in 120 runs, peers %u, sent %llu, received %llu, held %u",
+				(unsigned long long)edge, (unsigned long long)diagMeets, peers,
+				(unsigned long long)sent, (unsigned long long)received, (unsigned)rx.size());
+		diagMeets = 0;
+	}
 }
 
 void LinkService::receiveEthFrame(const u8 *frame, u32 size)
@@ -393,14 +461,13 @@ void LinkService::receiveEthFrame(const u8 *frame, u32 size)
 	logFrame("out", frame, size);
 	if (answerDhcp(frame, size) || answerRouter(frame, size))
 		return;
-	retro_link_port_t *h = handle.load();
-	if (h == nullptr || peers < 2 || size < 14 || size > FRAME_MAX)
+	if (handle == nullptr || !inRun || peers < 2 || size < 14 || size > FRAME_MAX)
 		// With nobody to hear it, the frame is lost on the wire
 		return;
 
-	// Stamped no earlier than the promise last made, which is what lets the
-	// other consoles run up to it without asking.
-	u64 tick = std::max({ now(), safe, lastStamp });
+	// Stamped no earlier than the promise, which is what lets the other
+	// consoles run up to it without asking; it lands there.
+	const u64 tick = std::max({ sh4_sched_now64(), safe, lastStamp });
 	lastStamp = tick;
 
 	u8 buf[FRAME_MAX];
@@ -411,120 +478,143 @@ void LinkService::receiveEthFrame(const u8 *frame, u32 size)
 		memset(buf + len, 0, FRAME_MIN - len);
 		len = FRAME_MIN;
 	}
-	if (link.send(h, tick, RETRO_LINK_BROADCAST, buf, len))
+	if (iface.send_msg(handle, tick, RETRO_LINK_BROADCAST, buf, len))
 		sent++;
-}
-
-int LinkService::tick()
-{
-	if (handle.load() == nullptr)
-		return 0;
-	u64 t = now();
-	if (t >= nextRv)
-		rendezvous(t);
-	deliver(t);
-
-	t = now();
-	u64 next = nextRv;
-	if (!rx.empty())
-		next = std::min(next, rx.front().tick);
-	u64 delta = next > t ? next - t : 1;
-	return (int)std::min<u64>(delta, SH4_MAIN_CLOCK);
-}
-
-void LinkService::rendezvous(u64 t)
-{
-	retro_link_port_t *h = handle.load();
-	if (h == nullptr)
-		return;
-	const bool linked = peers >= 2;
-	const u64 g = linked ? grain : grainAlone;
-	const u64 a = linked ? ahead : grainAlone;
-
-	// Published before anything is read: a console parked on this one's
-	// promise cannot move until it has been told the promise moved. Blocks,
-	// on the emulation thread, until the others have promised far enough.
-	safe = std::max(safe, t + a);
-	u32 wake = RETRO_LINK_WAKE_NONE;
-	auto before = std::chrono::steady_clock::now();
-	link.advance(h, t, safe, t + g, &wake);
-	if (diag)
-	{
-		auto after = std::chrono::steady_clock::now();
-		double ms = std::chrono::duration<double, std::milli>(after - before).count();
-		if (diagMeets == 0)
-			diagStart = t;
-		diagMeets++;
-		diagWaitMs += ms;
-		diagMaxMs = std::max(diagMaxMs, ms);
-		double span = std::chrono::duration<double>(after - diagSince).count();
-		if (span >= 2.0)
-		{
-			WARN_LOG(NETWORK, "[Ethernet] diag: %.2f s wall, %.3f s emulated, %llu meets, waited %.0f ms (max %.1f), peers %u, sent %llu, received %llu",
-					span, (double)(t - diagStart) / CLOCK_RATE, (unsigned long long)diagMeets, diagWaitMs, diagMaxMs,
-					peers, (unsigned long long)sent, (unsigned long long)received);
-			diagSince = after;
-			diagMeets = 0;
-			diagWaitMs = diagMaxMs = 0;
-		}
-	}
-
-	unsigned count = 0;
-	if (link.peers(h, &count) < 0)
-		count = 0;
-	if (count < 2)
-		count = 0;
-	if (count != peers)
-		WARN_LOG(NETWORK, "[Ethernet] the cable now joins %u console(s)%s", count ? count : 1,
-				count >= 2 ? "" : " -- nothing on the other end");
-	peers = count;
-	drain();
-	nextRv = t + g;
 }
 
 void LinkService::insert(Frame&& f)
 {
+	if (rx.size() >= RX_MAX)
+	{
+		static int told;
+		if (told++ < 8)
+			WARN_LOG(NETWORK, "[Ethernet] %u frames waiting: one dropped", (unsigned)rx.size());
+		return;
+	}
 	auto at = std::upper_bound(rx.begin(), rx.end(), f.tick,
 			[](u64 t, const Frame& e) { return t < e.tick; });
 	rx.insert(at, std::move(f));
 }
 
+// After every advance: everything the grant made receivable, kept until it lands
 void LinkService::drain()
 {
-	retro_link_port_t *h = handle.load();
-	if (h == nullptr)
-		return;
-	u8 buf[FRAME_MAX];
-	while (rx.size() < RX_QUEUE)
+	u8 buf[RETRO_LINK_MAX_PAYLOAD];
+	for (;;)
 	{
 		size_t len = sizeof(buf);
 		u64 tick = 0;
 		unsigned from = 0;
-		if (!link.recv(h, &tick, &from, buf, &len))
-			break;
-		if (len < 14)
+		if (!iface.recv_msg(handle, &tick, &from, buf, &len))
+		{
+			if (len == 0)
+				break;
+			// Longer than any payload: take it off and drop it
+			iface.recv_msg(handle, nullptr, nullptr, nullptr, nullptr);
+			continue;
+		}
+		if (len < 14 || len > FRAME_MAX)
 			continue;
 		insert(Frame{ tick, std::vector<u8>(buf, buf + len) });
 	}
 }
 
-void LinkService::deliver(u64 t)
+// Hands the chip each frame that has landed, in order. A frame the chip has
+// no room for waits, and the ones behind it with it.
+void LinkService::deliver(u64 now)
 {
-	while (!rx.empty() && rx.front().tick <= t)
+	while (!rx.empty() && rx.front().tick <= now && retryAt <= now)
 	{
-		Frame f = std::move(rx.front());
-		rx.pop_front();
+		const Frame& f = rx.front();
+		const int r = bba_link_deliver(f.data.data(), (u32)f.data.size());
+		if (r == 0)
+		{
+			retryAt = now + RX_RETRY;
+			break;
+		}
 		logFrame("in ", f.data.data(), f.data.size());
-		// The chip drops it itself when its receiver is off, as the hardware does
-		if (bba_link_deliver(f.data.data(), (u32)f.data.size()))
+		if (r > 0)
 			received++;
+		rx.pop_front();
 	}
 }
 
-void LinkService::arm()
+// The next event: the grant, the next frame to land or the frame end
+void LinkService::arm(u64 now)
 {
-	if (schedId != -1)
-		sh4_sched_request(schedId, 1);
+	if (schedId == -1)
+		return;
+	u64 next = std::min(limit, frameEnd_);
+	if (!rx.empty())
+		next = std::min(next, std::max(rx.front().tick, retryAt));
+	const u64 delta = next > now ? next - now : 1;
+	sh4_sched_request(schedId, (int)std::min<u64>(delta, SH4_MAIN_CLOCK));
+}
+
+constexpr u32 STATE_MAGIC = 0x4b4e4c46;	// "FLNK"
+constexpr u32 STATE_VERSION = 1;
+
+void LinkService::serialize(Serializer& ser)
+{
+	if (handle == nullptr)
+		return;
+	ser << STATE_MAGIC;
+	ser << STATE_VERSION;
+	ser << edge;
+	ser << safe;
+	ser << lastStamp;
+	ser << retryAt;
+	ser << (u32)rx.size();
+	for (const Frame& f : rx)
+	{
+		ser << f.tick;
+		ser << (u32)f.data.size();
+		ser.serialize(f.data.data(), f.data.size());
+	}
+}
+
+// At a frame edge, after the machine's own state: no detach, no re-attach
+void LinkService::deserialize(Deserializer& deser)
+{
+	if (handle == nullptr)
+		return;
+	rx.clear();
+	inRun = false;
+	u32 magic = 0, version = 0;
+	try {
+		deser >> magic;
+		if (magic == STATE_MAGIC)
+			deser >> version;
+	} catch (const Deserializer::Exception&) {
+		magic = 0;
+	}
+	if (magic != STATE_MAGIC || version != STATE_VERSION)
+	{
+		// Saved unlinked: the SH-4 clock is where the port stands
+		renumbered = true;
+		refreshPeers();
+		return;
+	}
+	deser >> edge;
+	deser >> safe;
+	deser >> lastStamp;
+	deser >> retryAt;
+	u32 count;
+	deser >> count;
+	for (u32 i = 0; i < count; i++)
+	{
+		Frame f;
+		u32 len;
+		deser >> f.tick;
+		deser >> len;
+		if (len > FRAME_MAX)
+			throw Deserializer::Exception("Invalid link frame");
+		f.data.resize(len);
+		deser.deserialize(f.data.data(), len);
+		rx.push_back(std::move(f));
+	}
+	renumbered = false;
+	refreshPeers();
 }
 
 static void put16(u8 *p, u16 v) { p[0] = v >> 8; p[1] = (u8)v; }
@@ -557,7 +647,7 @@ bool LinkService::answerDhcp(const u8 *frame, u32 size)
 	const u8 *req = udp + 8;
 	if (req[0] != 1 || memcmp(req + 236, "\x63\x82\x53\x63", 4) != 0)
 		return true;	// not a BOOTREQUEST; still nothing for the cable
-	if (handle.load() == nullptr)
+	if (handle == nullptr)
 		return true;
 
 	// The message type: a discover gets an offer, anything else an ack
@@ -640,12 +730,16 @@ bool LinkService::answerDhcp(const u8 *frame, u32 size)
 	return true;
 }
 
+
 // Handed to the chip as if it came off the wire, at once
 void LinkService::reply(std::vector<u8>&& frame)
 {
-	insert(Frame{ now(), std::move(frame) });
-	arm();
+	const u64 now = sh4_sched_now64();
+	insert(Frame{ now, std::move(frame) });
+	if (inRun)
+		arm(now);
 }
+
 
 // What the console says to its router. An ARP for it is answered with the
 // router's MAC, a DNS query with "no such name", and anything else sent to the
@@ -788,12 +882,68 @@ modbba::Service *createService()
 	return service;
 }
 
+bool sync(bool wanted)
+{
+	if (wanted)
+		return static_cast<LinkService *>(createService())->attach();
+	if (service != nullptr)
+		service->detach();
+	return false;
+}
+
+bool attached()
+{
+	return service != nullptr && service->attached();
+}
+
+u64 span()
+{
+	return service != nullptr ? service->span() : 0;
+}
+
+void frameStart()
+{
+	service->frameStart();
+}
+
+u64 frameEndTick()
+{
+	return service->frameEndTick();
+}
+
+void frameEnd()
+{
+	service->frameEnd();
+}
+
+void reset()
+{
+	if (service != nullptr)
+		service->renumber();
+}
+
+void serialize(Serializer& ser)
+{
+	if (service != nullptr)
+		service->serialize(ser);
+}
+
+void deserialize(Deserializer& deser)
+{
+	if (service != nullptr)
+		service->deserialize(deser);
+}
+
+size_t serializeSize()
+{
+	// The header, and as many frames as are ever held
+	return 64 + RX_MAX * (8 + 4 + FRAME_MAX);
+}
+
 void detachAll()
 {
-	std::lock_guard<std::mutex> _(ifaceMutex);
-	haveIface = false;
 	if (service != nullptr)
-		service->detachFromShell();
+		service->detach();
 }
 
 }	// namespace net::link

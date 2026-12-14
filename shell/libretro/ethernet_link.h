@@ -19,8 +19,10 @@
 // The Broadband Adapter cabled to the frontend's link bus (ethernet_link.cpp).
 #pragma once
 #include "types.h"
+#include <libretro.h>
 
-struct retro_link_interface;
+class Serializer;
+class Deserializer;
 
 namespace net::modbba {
 class Service;
@@ -29,14 +31,35 @@ class Service;
 namespace net::link
 {
 
-// The frontend's link interface while a game is loaded, or nullptr
-void setInterface(const retro_link_interface *link);
+// Asks the frontend for its link bus, giving it the port list (retro_load_game)
+bool init(retro_environment_t env);
+// Attaches the adapter's port, or detaches it, to match the options: in
+// retro_load_game and retro_reset only. Returns whether it is attached.
+bool sync(bool wanted);
+bool attached();
+// The SH-4 cycles every retro_run covers while attached
+u64 span();
+
+// Around the emulation of one retro_run while attached: the frame-start
+// advance, the tick the run ends at, and the frame-end publish
+void frameStart();
+u64 frameEndTick();
+void frameEnd();
+
+// The console was reset (retro_reset): its SH-4 clock starts again
+void reset();
+// The link state, appended to the core's savestate
+void serialize(Serializer& ser);
+void deserialize(Deserializer& deser);
+size_t serializeSize();
+
 // The adapter's network service (one per core instance, never deleted)
 modbba::Service *createService();
-// Leave the bus now, from any thread: also returns an emulation thread parked
-// waiting on a peer, so an unload must do it before stopping the machine.
+// Leave the bus (retro_unload_game, retro_deinit)
 void detachAll();
-// This console's MAC on the cable: SEGA's OUI and a tail made once per run
+// This console's MAC on the cable: SEGA's OUI and a tail made once per run,
+// or n.n.n when the option sets n (1-254)
 const u8 *consoleMac();
+void setMacTail(unsigned n);
 
 }
