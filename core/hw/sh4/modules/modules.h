@@ -110,8 +110,10 @@ public:
 	void reset();
 	void serialize(Serializer& ser);
 	void deserialize(Deserializer& deser);
-	void postDeserialize() {
-		updateBaudRate();
+	// A state from V43 on restores the callback as it was saved: only the
+	// bit timing is computed again, so a load leaves the scheduler as saved
+	void postDeserialize(bool schedRestored) {
+		updateBaudRate(!schedRestored);
 	}
 
 	u8 SCFRDR2_read();
@@ -143,7 +145,7 @@ private:
 	void setStatusBit(StatusBit bit);
 	bool isTDFE() const;
 	bool isRDF() const;
-	void updateBaudRate();
+	void updateBaudRate(bool reschedule = true);
 	void setBreak(bool on);
 	void sendBreak();
 	bool txDone();

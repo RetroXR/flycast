@@ -730,7 +730,7 @@ void deserialize(Deserializer& deser)
 
 	sh4_sched_deserialize(deser);
 	// let the serial port reschedule its callback after the scheduler has been deserialized
-	SCIFSerialPort::Instance().postDeserialize();
+	SCIFSerialPort::Instance().postDeserialize(deser.version() >= Deserializer::V43);
 }
 
 void serialize2(Serializer& ser)
