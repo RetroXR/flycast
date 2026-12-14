@@ -784,7 +784,8 @@ bool LinkService::answerRouter(const u8 *frame, u32 size)
 		const u32 ihl = (ip[0] & 0xf) * 4;
 		const u8 *udp = ip + ihl;
 		if (ip[9] == 17 && ihl >= 20 && size >= ETH + ihl + 8 + 12
-				&& memcmp(ip + 16, ROUTER_IP, 4) == 0 && get16(udp + 2) == 53)
+				&& memcmp(ip + 16, ROUTER_IP, 4) == 0 && get16(udp + 2) == 53
+				&& get16(udp + 4) >= 8 + 12)
 		{
 			const u32 qLen = std::min<u32>(get16(udp + 4) - 8, size - ETH - ihl - 8);
 			const u8 *q = udp + 8;
