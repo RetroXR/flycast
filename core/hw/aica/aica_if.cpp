@@ -23,6 +23,11 @@
 
 #include <ctime>
 
+#ifdef LIBRETRO
+// The frontend's calendar time, as local seconds since 1/1/70, if it has one
+bool retro_calendar_now(s64& local);
+#endif
+
 namespace aica
 {
 
@@ -40,6 +45,11 @@ u32 GetRTC_now()
 	if (config::GGPOEnable)
 		// 1/1/70 00:00:00
 		return (20 * 365 + 5) * 24 * 60 * 60;
+#ifdef LIBRETRO
+	s64 local;
+	if (retro_calendar_now(local))
+		return (u32)((20 * 365 + 5) * 24 * 60 * 60 + local);
+#endif
 
 	// The Dreamcast Epoch time is 1/1/50 00:00 but without support for time zone or DST.
 	// We compute the TZ/DST current time offset and add it to the result

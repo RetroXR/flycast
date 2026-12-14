@@ -1496,6 +1496,21 @@ static bool loadGame()
 	return true;
 }
 
+// The frontend's calendar time, which sets the RTC at load and reset (aica_if.cpp)
+static retro_calendar_time_interface calendar;
+static bool haveCalendar;
+
+bool retro_calendar_now(s64& local)
+{
+	if (!haveCalendar)
+		return false;
+	retro_calendar_time t {};
+	if (!calendar.get_current_time(&t) && !calendar.get_start_time(&t))
+		return false;
+	local = t.sec + t.utc_offset;
+	return true;
+}
+
 // The Broadband Adapter on the frontend's link bus (ethernet_link.cpp), when
 // the options cable it. Attached, the SH-4 runs on the retro_run thread.
 static void syncLink()
@@ -2357,6 +2372,13 @@ static bool set_dx11_hw_render()
 bool retro_load_game(const struct retro_game_info *game)
 {
 	net::link::init(environ_cb);
+	calendar = {};
+	calendar.interface_version = RETRO_CALENDAR_TIME_INTERFACE_VERSION;
+	haveCalendar = environ_cb(RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE, &calendar)
+			// A frontend that answered 107 as RetroXR's old link interface
+			// wrote pointers here
+			&& calendar.interface_version >= 1
+			&& calendar.interface_version <= RETRO_CALENDAR_TIME_INTERFACE_VERSION;
 #if defined(IOS)
 	bool can_jit;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_JIT_CAPABLE, &can_jit) && !can_jit) {
